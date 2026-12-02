@@ -1,1 +1,1 @@
-self.PL_VERSION = "2026.12.01-f984a1";
+self.PL_VERSION = "2026.12.01-15c9a7";

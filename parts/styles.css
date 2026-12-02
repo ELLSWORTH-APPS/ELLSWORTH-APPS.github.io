@@ -141,16 +141,22 @@ p { margin: 0; }
 .sec-h h2 { font: 600 17px/1.2 var(--f-ui); color: var(--ink); }
 .sec-h span { font-size: 14px; color: var(--ink-2); }
 .bins { display: grid; gap: 6px; }
-.types { display: grid; gap: 8px; }
-.type-sec { border: 1px solid var(--frame); border-radius: 6px; background: var(--card, #fff); }
-.type-sec > summary { list-style: none; display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 14px 14px; cursor: pointer; font: 600 17px/1.2 var(--f-ui); color: var(--ink); }
+.types { display: grid; gap: 10px; }
+/* Type bars: dark with big white letters, so they read in bright sun. */
+.type-sec { border: 2px solid var(--cabinet); border-radius: 6px; background: var(--steel-2); overflow: hidden; }
+.type-sec > summary { list-style: none; display: flex; justify-content: space-between; align-items: center; gap: 10px; min-height: 56px; padding: 12px 14px;
+  cursor: pointer; background: var(--cabinet); color: #FFFFFF; font: 700 19px/1.2 var(--f-ui); letter-spacing: .01em; }
 .type-sec > summary::-webkit-details-marker { display: none; }
-.type-sec > summary::before { content: "\25B8"; color: var(--ink-2); margin-right: 2px; transition: transform .15s; }
+.type-sec > summary::before { content: "\25B6"; font-size: 14px; color: var(--tan); margin-right: 2px; transition: transform .15s; }
 .type-sec[open] > summary::before { transform: rotate(90deg); }
 .type-sec .tn { flex: 1; }
-.type-sec .tc { display: flex; gap: 8px; align-items: center; font: 500 14px/1 var(--f-ui); color: var(--ink-2); }
-.type-sec .t-out { color: #c0392b; } .type-sec .t-low { color: #b7791f; }
-.type-sec > .bins { padding: 0 8px 8px; }
+.type-sec .tc { display: flex; gap: 6px; align-items: center; font: 700 15px/1 var(--f-ui); }
+.type-sec .tc b, .type-sec .tc .n { padding: 6px 9px; border-radius: 4px; }
+.type-sec .t-out { background: var(--out-tag); color: #FFFFFF; }
+.type-sec .t-low { background: var(--low-tag); color: #241A00; }
+.type-sec .tc .n { background: var(--tan); color: var(--tan-ink); min-width: 32px; text-align: center; }
+.type-sec > .bins { padding: 8px; }
+.type-sec .bin { border: 2px solid var(--frame); }
 .bin { position: relative; appearance: none; width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 11px 12px 11px 15px; border: 1px solid var(--frame); border-radius: 4px; background: var(--label); color: inherit; text-align: left; }
 button.bin:hover { border-color: var(--ink-2); }
 .bin[aria-current="true"] { border-color: var(--act); box-shadow: inset 0 0 0 1px var(--act); }
