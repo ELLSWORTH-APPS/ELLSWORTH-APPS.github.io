@@ -43,12 +43,16 @@
     tab: "parts", q: "", mq: "", st: "all", hFilter: "all", hPart: null, hMore: 0,
     openId: null,    // a part's ID, "m:" and a machine's ID, "new" (adding a part) or "count" (counting the shelf)
     editing: null, detailStale: false, listScroll: 0, count: null, forMachine: null,
-    keyBad: false, update: false, confirmReset: false, confirmRemove: false, installEvt: null, storageError: false, shareText: ""
+    keyBad: false, update: false, confirmReset: false, confirmRemove: false, installEvt: null, storageError: false, shareText: "",
+    pkAvail: false, pkBusy: false   // the phone can keep the code in its password manager (fingerprint or screen lock)
   };
   // The sheet's last copy, plus what this phone did that the sheet hasn't confirmed yet.
   const D = {
     setup: null, ver: "", baseAt: 0, loaded: false, parts: new Map(), moves: [], machines: [], config: {}, sheetUrl: "", movesTotal: 0,
-    outbox: [], busy: false, again: null, fails: 0, offline: false, lastOk: 0, tick: 0, timer: null, kickTimer: null, swReg: null
+    outbox: [], busy: false, again: null, fails: 0, offline: false, lastOk: 0, tick: 0, timer: null, kickTimer: null, swReg: null,
+    pk: null,      // { at, id, key }: the code this phone saved in its password manager
+    boot: null,    // what this start found on the phone, for the note on the sheet's Sync tab
+    hello: null    // that note, waiting to go with the next trip to the sheet
   };
   // The PIN lock.
   const L = { pin: null, open: false, mode: "unlock", entry: "", first: "", msg: "", bad: false, shake: false, fails: 0, until: 0, fromSetup: false };
@@ -307,7 +311,8 @@
     renderHeader();
     const full = !!opts.full || D.tick % 8 === 0;
     let r;
-    try { r = await M.withLock(() => M.syncAll({ full })); }
+    const hello = D.hello;
+    try { r = await M.withLock(() => M.syncAll({ full, hello })); }
     catch (e) { r = { ok: false, error: "storage", message: String((e && e.message) || e) }; }
     D.busy = false;
     try { await reloadFromDb(); } catch (e) { /* keep what's on screen */ }
@@ -333,6 +338,7 @@
       return;
     }
     D.fails = 0; D.badKeys = 0; D.offline = false; D.lastOk = Date.now();
+    if (hello && D.hello === hello) D.hello = null;
     (r.rejected || []).forEach(x => toast("Couldn't save one update: " + ((x && x.why) || "the sheet turned it down")));
     render(true);
     if (opts.user) toast(D.outbox.length ? "Still sending…" : "Everything's synced with your sheet.");
@@ -345,26 +351,33 @@
     S.tab = "parts";   // the app always opens on the parts list, where Back stays put
     registerSW();
     wireLifecycle();
+    checkPasskey();   // whether this phone can keep the code in its password manager (answers in a moment)
     // What's saved on this phone. The setup code also has a spare copy, so a phone whose storage hiccups
     // (it happens on iPhones right after the app comes back) never asks for the code again.
     const saved = await readSaved();
     const spare = goodSetup(lsGet("setup", null));
     const reloaded = reloadedForStorage();
+    let waited = 0;
+    try { waited = Number(sessionStorage.getItem("pl.waited")) || 0; sessionStorage.removeItem("pl.waited"); } catch (e) { /* none */ }
+    D.boot = bootFacts(saved, spare);
     if (!saved.ok) {
       // Storage that doesn't answer never means setting up again. A fresh start of the page usually clears it up;
       // after that, a screen that keeps trying by itself.
       if (!reloaded) { reloadForStorage(); return; }
       S.phase = "stuck"; S.stuckAt = Date.now(); S.stuckSpare = !!spare; render(); waitForStorage(); return;
     }
-    let setup = goodSetup(saved.setup);
+    let setup = goodSetup(saved.setup), hello = null;
     if (!setup && spare) {   // storage lost the setup but the spare copy has it: put it back
       setup = spare;
+      hello = { why: "restored" };
       try { await M.set("setup", setup); } catch (e) { /* the first sync puts it back */ }
-    }
+    } else if (setup && (saved.tries > 1 || reloaded || waited)) hello = { why: "storage", tries: saved.tries, reload: reloaded || waited > 0, stuck: waited };
     D.setup = setup;
     D.outbox = Array.isArray(saved.outbox) ? saved.outbox : [];
     L.pin = goodPin(saved.pin) || goodPin(lsGet("pin", null));
     if (L.pin && !goodPin(saved.pin) && saved.ok) M.set("pin", L.pin).catch(() => { /* next change */ });
+    D.pk = goodPk(saved.pk) || goodPk(lsGet("pk", null));
+    if (D.pk && !goodPk(saved.pk)) M.set("pk", D.pk).catch(() => { /* next time */ });
     D.lastOk = saved.lastOk || 0;
     const base = saved.base;
     if (base && base.state) loadState(base.state, base.ver, base.at);
@@ -375,6 +388,8 @@
     }
     if (D.setup) { lsSet("setup", spareOf(D.setup)); keepStorage(); }
     if (L.pin) lsSet("pin", L.pin);
+    if (D.pk) lsSet("pk", D.pk);
+    if (hello && D.setup) D.hello = Object.assign({ id: newId("H") }, hello, phoneInfo(), { boot: D.boot });
     if (!D.setup) {
       // Nothing saved on this phone at all. If the phone's saved passwords have the code, set up with it.
       S.phase = "setup";
@@ -394,19 +409,21 @@
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const goodSetup = x => (x && typeof x === "object" && normKey(x.key).length === 12 && typeof x.url === "string" && /^https?:\/\//.test(x.url) ? x : null);
   const goodPin = x => (x && typeof x === "object" && typeof x.salt === "string" && typeof x.hash === "string" && x.hash ? x : null);
+  const goodPk = x => (x && typeof x === "object" && normKey(x.key).length === 12 ? x : null);
   const spareOf = st => ({ key: st.key, url: st.url, device: st.device || "", at: st.at || Date.now() });
+  const phoneInfo = () => ({ phone: isIOS() ? "iPhone" : isAndroid() ? "Android" : "computer", app: standalone() });
   // A few quick tries, each on a fresh connection, before deciding this phone's storage isn't answering.
   async function readSaved() {
     const waits = [0, 400, 1200];
     for (let i = 0; i < waits.length; i++) {
       if (i) { M.reset(); await sleep(waits[i]); }
       try {
-        const all = Promise.all(["setup", "base", "outbox", "pin", "lastOk"].map(k => M.get(k)));
+        const all = Promise.all(["setup", "base", "outbox", "pin", "lastOk", "pk"].map(k => M.get(k)));
         all.catch(() => { /* handled below */ });
         const got = await Promise.race([all, sleep(9000).then(() => null)]);
         if (!got) continue;   // stuck: start over on a fresh connection
-        const [setup, base, outbox, pin, lastOk] = got;
-        return { ok: true, tries: i + 1, setup, base, outbox, pin, lastOk };
+        const [setup, base, outbox, pin, lastOk, pk] = got;
+        return { ok: true, tries: i + 1, setup, base, outbox, pin, lastOk, pk };
       } catch (e) { /* try again */ }
     }
     return { ok: false, tries: waits.length };
@@ -426,12 +443,43 @@
     setTimeout(async () => {
       if (S.phase !== "stuck") return;
       M.reset();
-      try { await M.get("setup"); location.reload(); }
-      catch (e) {
+      try {
+        await M.get("setup");
+        try { sessionStorage.setItem("pl.waited", String(Math.max(1, Math.round((Date.now() - S.stuckAt) / 1000)))); } catch (e) { /* fine */ }
+        location.reload();
+      } catch (e) {
         if (!S.stuckLong && Date.now() - S.stuckAt > 25000) { S.stuckLong = true; renderStuck(); }
         waitForStorage();
       }
     }, 2500);
+  }
+  // What this start found on the phone, for the note on the sheet's Sync tab when a phone has to set up again
+  // (same as the Machine List), so it's easy to see when and how a phone loses what the app saved.
+  function bootFacts(saved, spare) {
+    let ls = 0;
+    try { for (let i = 0; i < localStorage.length; i++) if (/^pl\.(?!seenAt$)/.test(localStorage.key(i) || "")) ls++; } catch (e) { ls = -1; }
+    const had = saved.ok && !!(saved.setup || (saved.base && saved.base.state) || (Array.isArray(saved.outbox) && saved.outbox.length) || saved.pin);
+    const f = { idb: !saved.ok ? "error" : had ? "data" : "empty", spare: !!spare, ls,
+      sw: !!(navigator.serviceWorker && navigator.serviceWorker.controller), pm: !!window.PasswordCredential, pk: canPasskey(), ua: uaShort() };
+    const seen = Number(lsGet("seenAt", 0)) || 0;
+    if (seen) f.away = Math.max(0, Math.round((Date.now() - seen) / 60000));
+    try {
+      const sm = navigator.storage;
+      if (sm && sm.persisted) sm.persisted().then(p => { f.kept = !!p; }).catch(() => { /* unknown */ });
+      if (sm && sm.estimate) sm.estimate().then(e => { if (e && e.quota) f.freeMB = Math.max(0, Math.round((e.quota - (e.usage || 0)) / 1048576)); }).catch(() => { /* unknown */ });
+    } catch (e) { /* not on this phone */ }
+    return f;
+  }
+  function uaShort() {
+    const ua = navigator.userAgent || "";
+    let os = "", m;
+    if (/iPhone|iPad|iPod/.test(ua) && (m = ua.match(/OS (\d+)_(\d+)/))) os = "iOS " + m[1] + "." + m[2];
+    else if ((m = ua.match(/Android (\d+)/))) os = "Android " + m[1];
+    else if (/Windows/.test(ua)) os = "Windows";
+    else if (/Mac OS X/.test(ua)) os = "Mac";
+    const b = /SamsungBrowser\//.test(ua) ? "Samsung Internet" : /EdgA\/|EdgiOS|Edg\//.test(ua) ? "Edge" : /DuckDuckGo/.test(ua) ? "DuckDuckGo"
+      : /Firefox\/|FxiOS/.test(ua) ? "Firefox" : /CriOS|Chrome\//.test(ua) ? "Chrome" : /Version\/[\d.]+.*Safari\//.test(ua) ? "Safari" : "";
+    return (os + " " + b).trim().slice(0, 40);
   }
 
   // The phone's saved passwords (Google Password Manager on Android) keep a copy of the code, apart from the app's
@@ -466,6 +514,111 @@
     S.setupNote = r.bad ? "The code saved on this phone didn't work. Type the one from your sheet." : r.why;
     return false;
   }
+  // ---------------------------------------------------------------- the code, kept in the phone's password manager
+  // Some phones clear everything an app saved (the Machine List's Sync tab shows it happening), and the spare copy
+  // goes with it. A passkey lives in the phone's password manager instead (Google Password Manager on Android,
+  // iCloud Keychain on iPhone), which clearing the app doesn't touch. This passkey is only a safe place for the code:
+  // its user ID holds "PL1:" and the code, and a fingerprint or the screen lock gets the code back. The sheet still
+  // checks the code the same as always.
+  const PK_TAG = "PL1:";
+  const FP_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 11v3a7 7 0 0 1-1.3 4"/><path d="M8.6 9A4 4 0 0 1 16 11v1.5"/><path d="M5.7 7.2A8 8 0 0 1 20 11v2"/><path d="M4 11.4v.6a8 8 0 0 0 .7 3.2"/><path d="M16 15.6a11 11 0 0 1-1.1 3.6"/><path d="M8.2 13.2v.8a3.8 3.8 0 0 1-.6 2"/></svg>';
+  const canPasskey = () => !!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.create && window.isSecureContext);
+  const pkSaved = () => !!(D.pk && D.setup && normKey(D.pk.key) === normKey(D.setup.key));
+  function randomBytes(n) { const a = new Uint8Array(n); crypto.getRandomValues(a); return a; }
+  const b64u = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const pkRequest = () => ({ challenge: randomBytes(32), rpId: location.hostname, allowCredentials: [], userVerification: "preferred", timeout: 120000 });
+  // Whether this phone can do it (a fingerprint or screen lock is set up). Checked once at the start.
+  async function checkPasskey() {
+    let ok = false, now = false;
+    try { ok = !!(canPasskey() && await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()); } catch (e) { ok = false; }
+    try {
+      if (ok && typeof PublicKeyCredential.getClientCapabilities === "function") {
+        const caps = await PublicKeyCredential.getClientCapabilities();
+        now = !!(caps && caps.immediateGet);   // newer phones: one window with every code saved for this app, or none at all
+      }
+    } catch (e) { now = false; }
+    S.pkNow = now;
+    if (ok === S.pkAvail) return;
+    S.pkAvail = ok;
+    if (S.phase === "setup" && !S.autoSetup) renderSignin(true);
+    else if (S.phase === "app") { if (S.tab === "parts") renderParts(); else if (S.tab === "me") renderMe(); }
+  }
+  function keepPk(pk) {
+    D.pk = pk;
+    lsSet("pk", pk);
+    M.set("pk", pk).catch(() => { /* the spare copy has it */ });
+  }
+  // Saves this phone's code as a passkey. The phone asks for a fingerprint or the screen lock, then it's done.
+  async function savePasskey() {
+    if (!D.setup || !canPasskey() || S.pkBusy) return;
+    S.pkBusy = true;
+    const code = normKey(D.setup.key);
+    const who = firstName(S.me.name) || "Me";
+    const app = (D.config && D.config.brand) || "Parts";
+    try {
+      const cred = await navigator.credentials.create({ publicKey: {
+        rp: { id: location.hostname, name: app },
+        user: { id: new TextEncoder().encode(PK_TAG + code), name: who + " – Parts", displayName: who + " – " + app },
+        challenge: randomBytes(32),
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+        authenticatorSelection: { residentKey: "required", requireResidentKey: true, userVerification: "preferred" },
+        hints: ["client-device"], timeout: 120000, attestation: "none"
+      } });
+      if (!cred) throw new Error("it wasn't saved");
+      keepPk({ at: Date.now(), id: b64u(cred.rawId), key: code });
+      toast("Code saved. If this phone ever clears the app, tap Use my saved code and use your fingerprint.");
+    } catch (e) {
+      // NotAllowedError: they closed the phone's window, so there's nothing to say
+      if (!e || (e.name !== "NotAllowedError" && e.name !== "AbortError")) toast("Couldn't save your code on this phone" + (e && e.message ? ": " + e.message : "") + ".");
+    } finally {
+      S.pkBusy = false;
+      if (S.phase === "app") { if (S.tab === "parts") renderParts(); else if (S.tab === "me") renderMe(); }
+    }
+  }
+  // The code inside what the password manager gave back: one of this app's passkeys, or a saved password.
+  function codeOfCred(cred) {
+    if (!cred) return "";
+    if (cred.type === "password") { const c = normKey(cred.password); return c.length === 12 ? c : ""; }
+    const uh = cred.response && cred.response.userHandle;
+    if (!uh) return "";
+    let txt = "";
+    try { txt = new TextDecoder().decode(uh); } catch (e) { return ""; }
+    if (txt.indexOf(PK_TAG) !== 0) return "";   // a passkey for something else on this site
+    const c = normKey(txt.slice(PK_TAG.length));
+    if (c.length !== 12) return "";
+    S.pkCred = cred.rawId ? b64u(cred.rawId) : "";
+    return c;
+  }
+  // "Use my saved code" on the setup screen: the phone shows the code saved for this app, a fingerprint or the screen
+  // lock opens it, and the app sets up with it. Nothing to type. The phone's window opens straight from the tap.
+  async function useSavedCode() {
+    if (S.pkBusy) return;
+    if (navigator.onLine === false) { toast("No signal. You need service to get back in."); return; }
+    S.pkBusy = true;
+    let code = "", how = "keychain", asked = false;
+    try {
+      if (S.pkAvail && S.pkNow) {
+        try {
+          const c = await navigator.credentials.get({ mediation: "immediate", password: !!window.PasswordCredential, publicKey: pkRequest() });
+          code = codeOfCred(c); how = c && c.type === "password" ? "keychain" : "passkey"; asked = true;
+        } catch (e) { asked = !!(e && e.name === "NotAllowedError"); }   // nothing saved, or they closed it
+      }
+      if (!asked && S.pkAvail) {
+        try { code = codeOfCred(await navigator.credentials.get({ publicKey: pkRequest() })); how = "passkey"; }
+        catch (e) { /* none saved, or they closed it */ }
+      }
+      if (!code && !asked && window.PasswordCredential) { code = await savedCode(false); how = "keychain"; }
+    } finally { S.pkBusy = false; }
+    if (!code) { toast("No saved code on this phone yet. Type it below this once."); return; }
+    S.autoSetup = true;
+    render();
+    const r = await connect(code, how);
+    S.autoSetup = false;
+    if (r.ok) return;
+    S.setupNote = r.bad ? "The saved code didn't work. It may have been changed. Type the one from your sheet." : r.why;
+    renderSignin(true);
+  }
+
   // Asks the phone to keep the app's storage even when it runs low on space.
   function keepStorage() {
     try {
@@ -542,18 +695,12 @@
     if (btn) btn.textContent = "Connect";
     showWarn(form, "setupWarn", r.why);
   }
-  async function useSavedCode() {
-    const code = await savedCode(false);
-    const inp = $("#setupCode");
-    if (!code) { toast("No code saved on this phone yet."); return; }
-    if (inp) { inp.value = fmtKey(code); const f = inp.closest("form"); if (f) doSetup(f); }
-  }
-
   // Signs this phone in with a setup code: downloads everything, saves it on the phone and opens the app.
   async function connect(code, why) {
     const device = newId("D");
+    const hello = Object.assign({ id: newId("H"), why, storage: S.storageError ? "error" : "" }, phoneInfo(), { boot: D.boot || {} });
     let res;
-    try { res = await M.post(CFG.syncUrl, { key: code, device, app: VERSION, full: true, ops: [] }, 60000); }
+    try { res = await M.post(CFG.syncUrl, { key: code, device, app: VERSION, full: true, ops: [], hello }, 60000); }
     catch (e) {
       return { ok: false, why: e && e.server ? "Your sheet's sync link had a problem: " + e.message : "Couldn't reach your sheet. Check your signal and try again." };
     }
@@ -581,10 +728,12 @@
     S.tab = "parts";
     navStart();
     lsSet("seenAt", Date.now());
+    if (why === "passkey") keepPk({ at: Date.now(), id: S.pkCred || "", key: code });   // it came from the password manager, so it's saved there
     if (!L.pin && why === "setup") openLock("new", true);
     render();
     const n = activeParts().length;
-    toast(why === "keychain" ? "Set up again with the code saved on this phone." : `All set. ${plural(n, "part")} ${n === 1 ? "is" : "are"} saved on this phone.`);
+    toast(why === "passkey" ? "You're back in with your saved code." : why === "keychain" ? "Set up again with the code saved on this phone."
+      : `All set. ${plural(n, "part")} ${n === 1 ? "is" : "are"} saved on this phone.`);
     schedule(POLL_MS);
     if (why === "setup") setTimeout(() => rememberCode(code), L.open ? 1500 : 300);
     return { ok: true };
@@ -776,7 +925,7 @@
     </div>`;
   }
 
-  function renderSignin() {
+  function renderSignin(force) {
     const el = $("#signin");
     if (S.autoSetup) {
       el.dataset.v = "auto";
@@ -784,9 +933,13 @@
         <h2>Setting up this phone</h2><p>Using the setup code saved on this phone, and downloading the parts list.</p></div>`;
       return;
     }
-    if (el.querySelector("form[data-form='setup']") && el.dataset.v === String(!!S.installEvt)) return;   // keep what they're typing
-    el.dataset.v = String(!!S.installEvt);
+    const v = (S.installEvt ? "i" : "") + (S.pkAvail ? "p" : "");
+    if (!force && el.querySelector("form[data-form='setup']") && el.dataset.v === v) return;   // keep what they're typing
+    const was = $("#setupCode");
+    const typed = was ? was.value : "";
+    el.dataset.v = v;
     const ios = isIOS(), app = standalone();
+    const saved = S.pkAvail || !!window.PasswordCredential;
     let html = `<div class="card signin-card setup-card">
       <div class="brand-mark lg" aria-hidden="true">PT</div>
       <h2>Set up this phone</h2>`;
@@ -798,17 +951,19 @@
       html += `<p class="muted">Put it on your home screen so it opens like an app.${S.installEvt ? "" : " " + (isAndroid() ? "In Chrome, tap ⋮, then <b>Add to Home screen</b>." : "")}</p>`;
       if (S.installEvt) html += `<div class="row-actions"><button class="btn" type="button" data-action="install">Add to home screen</button></div>`;
     }
-    html += `<p>Type the setup code you were given. It's the same code as the Machine List app. You only do this once on each phone, and it needs signal to download the parts list.</p>
+    if (saved) html += `<div class="saved-code"><button class="btn wide" type="button" data-action="use-saved">${FP_SVG}Use my saved code</button>
+        <p class="muted small">Saved your code on this phone before? Tap here and use your fingerprint or screen lock. Nothing to type.</p></div>`;
+    html += `<p>${saved ? "New on this phone? Type" : "Type"} the setup code you were given. It's the same code as the Machine List app. You only do this once on each phone, and it needs signal to download the parts list.</p>
       <form class="editor" data-form="setup" autocomplete="off">
         <label for="setupCode">Setup code<input id="setupCode" name="code" class="code-input" type="text" inputmode="text" autocapitalize="characters" autocorrect="off" spellcheck="false" maxlength="14" placeholder="XXXX-XXXX-XXXX"></label>
         <p class="warn" id="setupWarn"${S.setupNote ? "" : " hidden"}>${esc(S.setupNote || "")}</p>
         <div class="row-actions"><button class="btn primary wide" type="submit">Connect</button></div>
-        ${window.PasswordCredential ? `<div class="row-actions"><button class="btn quiet wide" type="button" data-action="use-saved">Use the code saved on this phone</button></div>` : ""}
       </form>
       ${CFG.syncUrl ? "" : `<p class="warn-text">This copy of the app isn't linked to your sheet yet.</p>`}
       <p class="muted small">After this, the app works with no signal. What you do goes to your sheet by itself once you have service.</p>
     </div>`;
     el.innerHTML = html;
+    if (typed) { const i = $("#setupCode"); if (i) i.value = typed; }
   }
 
   // Notes at the top of a list: a new version of the app, or sync paused.
@@ -817,6 +972,13 @@
     if (S.update) html += `<div class="card card-pad notice upd"><p><b>A new version of the app is ready.</b> Reload to use it. Nothing you saved is lost.</p><button class="btn small primary" type="button" data-action="reload-app">Reload</button></div>`;
     if (S.keyBad) html += `<div class="card card-pad notice paused"><p><b>Sync is paused.</b> This phone's setup code was changed or turned off. Everything's still saved on this phone.</p><button class="btn small" type="button" data-tab="me">Fix it</button></div>`;
     return html;
+  }
+  // Until the code is saved in the phone's password manager: a card that does it with one tap. Not now hides it a few days.
+  function pkCard() {
+    if (!S.pkAvail || !D.setup || S.keyBad || pkSaved() || Date.now() - (Number(lsGet("pkLater", 0)) || 0) < 3 * 86400000) return "";
+    return `<div class="card card-pad tip pk-tip"><div><p><b>Save your code on this phone.</b> If the phone ever clears the app, you get back in with your fingerprint instead of typing the code.</p>
+      <div class="row-actions" style="margin-top:10px"><button class="btn small primary" type="button" data-action="pk-save"${S.pkBusy ? " disabled" : ""}>${FP_SVG}Save my code</button></div></div>
+      <button class="btn small quiet" type="button" data-action="pk-later" aria-label="Not now">✕</button></div>`;
   }
   function tipCard() {
     if (S.tipClosed || standalone() || lsGet("tipDone", false)) return "";
@@ -836,8 +998,7 @@
   function fitsShort(p) {
     const f = p.fits || [];
     if (!f.length) return "";
-    const names = f.slice(0, 3).map(id => machName(id) || id);
-    return "Fits " + names.join(", ") + (f.length > 3 ? ` and ${f.length - 3} more` : "");
+    return "Fits " + f.map(id => machName(id) || id).join(", ");   // every machine it goes on, however many
   }
   function partAria(p) {
     const s = stockOf(p);
@@ -883,7 +1044,7 @@
     S.forMachine = mach ? mach.id : null;
     const terms = mach ? [] : S.q.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const rows = sortParts(all.filter(p => (S.st === "all" || stockOf(p).st === S.st) && (mach ? (p.fits || []).includes(mach.id) : matches(p, terms))));
-    let html = noticeCards() + tipCard() + countTip(all);
+    let html = noticeCards() + pkCard() + tipCard() + countTip(all);
     const countFirst = n("none") > 0;   // while there are parts nobody has counted, counting is the main job
     html += `<div class="quick">
       <button class="btn${countFirst ? " primary" : ""}" type="button" data-action="count-start"${all.length ? "" : " disabled"}>Count the shelf</button>
@@ -899,9 +1060,17 @@
     else {
       const section = (title, list) => `<div class="sec-h"><h2>${esc(title)}</h2><span>${list.length}</span></div><div class="bins">${list.map(binRow).join("")}</div>`;
       if (mach) html += section("Fits the " + mach.name, rows);
-      else GROUPS.forEach(([k, l]) => { const g = rows.filter(p => groupOf(p.type) === k); if (g.length) html += section(l, g); });
+      else {   // one section per type (Oil filters, Air filters...), in the order of the sheet's Part types
+        const types = [];
+        rows.forEach(p => { const t = p.type || "Other"; if (!types.includes(t)) types.push(t); });
+        types.forEach(t => html += section(typeHeading(t), rows.filter(p => (p.type || "Other") === t)));
+      }
     }
     body.innerHTML = html;
+  }
+  // A type as a section heading: "Oil filter" reads "Oil filters".
+  function typeHeading(t) {
+    return /(filter|separator|breather|belt|plug|edge|cutter|bit)$/i.test(t) ? t + "s" : t;
   }
   function countTip(all) {
     const none = all.filter(p => stockOf(p).st === "none").length;
@@ -1102,6 +1271,12 @@
       <div class="row-actions"><button class="btn primary" type="button" data-action="sync-now"${S.keyBad ? " disabled" : ""}>Sync now</button>${D.sheetUrl ? `<a class="btn" href="${esc(D.sheetUrl)}" target="_blank" rel="noopener">Open my sheet</a>` : ""}</div>
       ${standalone() ? "" : `<details class="howto"><summary>Put the app on your home screen</summary>${installSteps()}${S.installEvt ? `<div class="row-actions" style="margin-top:8px"><button class="btn" type="button" data-action="install">Add to home screen</button></div>` : ""}</details>`}
     </section>
+    ${S.pkAvail || pkSaved() ? `<section class="card card-pad me-card">
+      <h3>Saved code</h3>
+      ${pkSaved() ? `<p class="ok-line">${FP_SVG}<span>Saved in this phone's password manager${D.pk.at ? " on " + esc(usDate(new Date(D.pk.at))) : ""}. If the phone ever clears the app, open it and tap <b>Use my saved code</b>.</span></p>`
+        : `<p>Save your code in this phone's password manager. If the phone ever clears the app, you get back in with your fingerprint instead of typing the code.</p>
+      <div class="row-actions"><button class="btn primary" type="button" data-action="pk-save"${S.pkBusy || S.keyBad ? " disabled" : ""}>${FP_SVG}Save my code</button></div>`}
+    </section>` : ""}
     <section class="card card-pad me-card">
       <h3>App lock</h3>
       ${L.pin ? `<label class="field" for="lockAfter">Ask for my PIN<select id="lockAfter">${LOCK_CHOICES.map(([ms, label]) => `<option value="${ms}"${ms === lockAfter ? " selected" : ""}>${label}</option>`).join("")}</select></label>
@@ -1159,7 +1334,7 @@
       return;
     }
     try { await M.clearAll(); } catch (e) { /* reload anyway */ }
-    ["seenAt", "tipDone", "countTipDone", "setup", "pin"].forEach(lsDel);
+    ["seenAt", "tipDone", "countTipDone", "setup", "pin", "pk", "pkLater"].forEach(lsDel);
     location.reload();
   }
 
@@ -1784,6 +1959,8 @@
     if (a === "reload-app") return location.reload();
     if (a === "setup-anyway") { S.phase = "setup"; S.storageError = true; return render(); }
     if (a === "use-saved") return useSavedCode();
+    if (a === "pk-save") return savePasskey();
+    if (a === "pk-later") { lsSet("pkLater", Date.now()); toast("Okay. You can save it any time under the person button."); return renderParts(); }
     if (a === "install") {
       const ev = S.installEvt;
       if (!ev) return;

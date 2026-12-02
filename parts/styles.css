@@ -343,6 +343,9 @@ button.bin:hover { border-color: var(--ink-2); }
 .lock .brand-mark.lg::before, .signin .brand-mark.lg::before { background: var(--label); }
 .lock .brand-mark.lg::before { background: var(--steel); }
 .code-input { font: 600 26px/1 var(--f-pn) !important; letter-spacing: .12em !important; text-transform: uppercase; text-align: center; }
+.saved-code { display: grid; gap: 8px; padding-bottom: 14px; border-bottom: 1px solid var(--frame); }
+.ok-line { display: flex; gap: 10px; align-items: flex-start; }
+.ok-line svg { flex: none; width: 22px; height: 22px; margin-top: 1px; fill: none; stroke: var(--ok); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .install-steps { display: grid; gap: 10px; }
 .install-steps ol { margin: 0; padding-left: 22px; display: grid; gap: 6px; }
 .install-steps .os { font-weight: 600; }

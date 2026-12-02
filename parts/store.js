@@ -6,6 +6,7 @@
      base    { ver, state, at }          the last copy of everything the sheet sent
      outbox  [op, ...]                   things you did that the sheet hasn't confirmed yet
      pin     { salt, hash, after }       the app lock
+     pk      { at, id, key }             the code this phone also saved in its password manager (a passkey)
      lastOk  time of the last good trip to the sheet */
 (function (root) {
   "use strict";
