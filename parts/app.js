@@ -44,6 +44,7 @@
     openId: null,    // a part's ID, "m:" and a machine's ID, "new" (adding a part) or "count" (counting the shelf)
     editing: null, detailStale: false, listScroll: 0, count: null, forMachine: null,
     keyBad: false, update: false, confirmReset: false, confirmRemove: false, installEvt: null, storageError: false, shareText: "",
+    openTypes: new Set(),   // part types opened on the Parts list
     pkAvail: false, pkBusy: false   // the phone can keep the code in its password manager (fingerprint or screen lock)
   };
   // The sheet's last copy, plus what this phone did that the sheet hasn't confirmed yet.
@@ -1061,9 +1062,19 @@
       const section = (title, list) => `<div class="sec-h"><h2>${esc(title)}</h2><span>${list.length}</span></div><div class="bins">${list.map(binRow).join("")}</div>`;
       if (mach) html += section("Fits the " + mach.name, rows);
       else {   // one section per type (Oil filters, Air filters...), in the order of the sheet's Part types
-        const types = [];
+        // Folded shut so the whole list of types fits on a screen; tap a type to open it. A search or a status
+        // filter opens every type that has a match.
+        const types = [], all = !!(S.q.trim() || S.st !== "all");
         rows.forEach(p => { const t = p.type || "Other"; if (!types.includes(t)) types.push(t); });
-        types.forEach(t => html += section(typeHeading(t), rows.filter(p => (p.type || "Other") === t)));
+        types.sort((a, b) => (a === "Other") - (b === "Other"));   // Other always last
+        html += `<div class="types">` + types.map(t => {
+          const list = rows.filter(p => (p.type || "Other") === t);
+          const out = list.filter(p => stockOf(p).st === "out").length, low = list.filter(p => stockOf(p).st === "low").length;
+          const open = all || S.openTypes.has(t);
+          return `<details class="type-sec" data-type="${esc(t)}"${open ? " open" : ""}><summary><span class="tn">${esc(typeHeading(t))}</span>
+            <span class="tc">${out ? `<b class="t-out">${out} out</b>` : ""}${low ? `<b class="t-low">${low} low</b>` : ""}<span class="n">${list.length}</span></span></summary>
+            <div class="bins">${list.map(binRow).join("")}</div></details>`;
+        }).join("") + `</div>`;
       }
     }
     body.innerHTML = html;
@@ -1895,6 +1906,12 @@
   }
 
   // ---------------------------------------------------------------- events
+  // Remember which part types are open, so they stay that way when the list redraws.
+  document.addEventListener("toggle", e => {
+    const d = e.target;
+    if (!d || !d.matches || !d.matches("details.type-sec") || S.q.trim() || S.st !== "all") return;
+    if (d.open) S.openTypes.add(d.dataset.type); else S.openTypes.delete(d.dataset.type);
+  }, true);
   document.addEventListener("click", e => {
     if (L.open) {
       const p = e.target.closest("[data-pin],[data-pin-act]");
